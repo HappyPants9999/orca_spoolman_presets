@@ -7,12 +7,13 @@
 # name = "PipSpool Slot Sync"
 # description = "Selects the PipSpool profile of the Spoolman spool loaded in each lane of a Moonraker printer for the matching filament slot. Never creates presets."
 # author = "HappyPants9999 (fork of DIEHARDave/orca_spoolman_presets)"
-# version = "0.2.0"
+# version = "0.3.0"
 # ///
 """PipSpool Slot Sync.
 
 A fork of DIEHARDave/orca_spoolman_presets for setups where PipSpool creates one Orca filament
-profile per Spoolman spool. Run it from the Plugins dialog and press Sync slots.
+profile per Spoolman spool. Use its "Slot Sync" tab (or run it from the Plugins dialog) and
+press Sync slots. It can also sync on its own when you pick a printer or start a new project.
 
 Sync slots
     Reads lane_data from the printer's Moonraker, asks Spoolman (through Moonraker's
@@ -33,6 +34,7 @@ This fork never creates or edits presets: PipSpool owns them.
 import json
 import queue
 import re
+import threading
 import urllib.error
 import urllib.request
 
@@ -312,6 +314,57 @@ def sync_slots(moonraker, snap, select=None, color=None):
     return rows
 
 
+# Automatic sync and per-printer URLs. Plain functions: no orca, no network.
+
+AUTO_SYNC_DELAY = 1.5   # seconds after the event, so Orca has finished switching presets first
+TAB_NAME = "Slot Sync"
+
+
+def event_name(event):
+    """A lifecycle event's name ("PresetSelected"), whatever form the enum arrives in."""
+    name = getattr(event, "name", None)
+    if name:
+        return str(name)
+    text = str(event or "")
+    return text.rsplit(".", 1)[-1].strip(" <>:'\"")
+
+
+def is_auto_sync_event(event, ctx):
+    """True for the moments a slot sync is worth doing on its own: a printer preset was
+    picked, or a new project was started. Filament selections are ignored (they are what
+    this plugin makes), and so are opened projects (they keep the slots they were saved with)."""
+    name = event_name(event)
+    if name == "NewProject":
+        return True
+    if name == "PresetSelected":
+        return str(getattr(ctx, "msg", "") or "").strip().lower() == "printer"
+    return False
+
+
+def tab_config(raw):
+    """The Slot Sync tab's settings: {"printers": {printer preset name: Moonraker URL}, "auto_sync": bool}."""
+    config = {"printers": {}, "auto_sync": False}
+    try:
+        loaded = json.loads(raw or "{}")
+    except (TypeError, ValueError):
+        loaded = {}
+    if isinstance(loaded, dict):
+        printers = loaded.get("printers")
+        if isinstance(printers, dict):
+            config["printers"] = {str(k): str(v) for k, v in printers.items() if isinstance(v, str) and v.strip()}
+        config["auto_sync"] = bool(loaded.get("auto_sync", False))
+    return config
+
+
+def clean_url(url):
+    return (url or "").strip().rstrip("/")
+
+
+def sync_summary(rows):
+    changed = sum(r["status"].startswith("Selected") for r in rows)
+    return "%d slot(s) changed. Presets stay unsaved project choices." % changed
+
+
 PAGE = r"""<!doctype html>
 <html><head><meta charset="utf-8"><style>
 :root { color-scheme: light dark; --line: rgba(127,127,127,.35); --a: #009688; }
@@ -374,8 +427,88 @@ orca.postMessage({command: 'init'});
 </script></body></html>"""
 
 
-if orca is not None:
+TAB_PAGE = r"""<!doctype html>
+<html><head><meta charset="utf-8"><style>
+:root { color-scheme: light dark; --line: rgba(127,127,127,.35); --a: #009688; }
+* { box-sizing: border-box; }
+body { margin: 0; padding: 18px 22px; font: 13px/1.45 var(--orca-font, system-ui, sans-serif);
+       color: var(--orca-fg, CanvasText); background: var(--orca-bg, Canvas); max-width: 980px; }
+h1 { font-size: 17px; margin: 0 0 4px; } h2 { font-size: 14px; margin: 20px 0 6px; }
+.row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+input[type=text] { flex: 1; min-width: 220px; font: inherit; color: inherit; background: transparent;
+                   border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; }
+button { font: inherit; border: 1px solid var(--a); background: var(--a); color: #fff; border-radius: 6px;
+         padding: 7px 14px; cursor: pointer; }
+button.quiet { background: transparent; color: inherit; border-color: var(--line); padding: 6px 12px; }
+button:disabled { opacity: .5; cursor: default; }
+.note { opacity: .7; font-size: 12px; margin: 2px 0 8px; }
+table { width: 100%; border-collapse: collapse; margin-top: 6px; }
+th, td { text-align: left; padding: 5px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font-weight: 600; font-size: 12px; opacity: .8; }
+.dim { opacity: .65; font-size: 12px; }
+#status { margin-top: 12px; min-height: 18px; }
+.error { color: #d13c32; }
+label.check { display: flex; gap: 8px; align-items: flex-start; cursor: pointer; }
+label.check input { margin-top: 3px; }
+</style></head><body>
+<h1>PipSpool Slot Sync</h1>
+<p class="note">Puts the PipSpool profile of each loaded spool (from the printer's Moonraker <code>lane_data</code>) into its filament slot.</p>
+
+<h2>Printer: <span id="printer">…</span></h2>
+<div class="row"><label for="url">Moonraker URL</label>
+  <input type="text" id="url" placeholder="http://little-bastard:7125"><button class="quiet" id="save">Save for this printer</button></div>
+<p class="note">Saved per Orca printer preset, so switching printers uses the right printer's lanes.</p>
+
+<h2>Sync slots</h2>
+<p class="note">On a multi-tool printer, press Orca's <b>Synchronize filament list</b> first so the slot count is right.</p>
+<div class="row"><button id="sync">Sync slots from printer</button></div>
+<table id="syncTable" hidden><thead><tr><th>Slot</th><th>Spool</th><th>Preset</th><th>Result</th></tr></thead><tbody></tbody></table>
+<div id="status"></div>
+
+<h2>Automatic</h2>
+<label class="check"><input type="checkbox" id="auto"><span>Sync slots on their own when I pick a printer or start a new project.
+  <span class="dim">This replaces a profile you picked by hand (for example a calibrated one) at those moments. Printers without a saved URL are skipped.</span></span></label>
+<p class="dim" id="last"></p>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function setBusy(value) { ['save', 'sync'].forEach(id => $(id).disabled = value); }
+function status(text, error) { $('status').textContent = text || ''; $('status').className = error ? 'error' : ''; }
+function send(command, extra) { orca.postMessage(Object.assign({command, url: $('url').value}, extra || {})); }
+$('save').onclick = () => { setBusy(true); status('Saving…'); send('save_url'); };
+$('sync').onclick = () => { setBusy(true); status('Working…'); send('sync'); };
+$('auto').onchange = () => send('auto', {enabled: $('auto').checked});
+function renderSync(rows) {
+  $('syncTable').hidden = false;
+  $('syncTable').tBodies[0].innerHTML = rows.map(r => '<tr><td>' + esc(r.slot) + '</td><td>' + esc(r.spool_name || (r.spool ? '#' + r.spool : '—')) +
+    (r.spool && r.spool_name ? ' <span class="dim">#' + esc(r.spool) + '</span>' : '') +
+    '</td><td>' + esc(r.preset) + '</td><td>' + esc(r.status) + '</td></tr>').join('') || '<tr><td colspan="4" class="dim">No lanes in lane_data</td></tr>';
+}
+orca.onMessage(m => {
+  if (!m) return;
+  if (m.printer !== undefined) $('printer').textContent = m.printer || '(no printer selected)';
+  if (m.url !== undefined && document.activeElement !== $('url')) $('url').value = m.url;
+  if (m.auto !== undefined) $('auto').checked = !!m.auto;
+  if (m.last !== undefined) $('last').textContent = m.last || '';
+  if (m.sync) renderSync(m.sync);
+  if (m.busy) return;
+  setBusy(false);
+  if (m.error !== undefined || m.message !== undefined) status(m.error || m.message || '', !!m.error);
+});
+orca.postMessage({command: 'init'});
+</script></body></html>"""
+
+
+THREAD_DENIED = ("OrcaSlicer did not allow a background thread. Open Plugins > Permissions, select "
+                 "PipSpool Slot Sync and allow background threads, then try again.")
+
+
+def build_plugin(orca):
+    """Define the capabilities against an `orca` module (the real one, or a fake in tests)."""
+
     class PipSpoolSlotSync(orca.script.ScriptPluginCapabilityBase):
+        """The original window, still available from the Plugins dialog."""
         window = None
         _commands = None
         _cancelled = False
@@ -429,8 +562,7 @@ if orca is not None:
             if message["command"] != "sync":
                 raise ValueError("Unknown command")
             rows = sync_slots(Moonraker(message.get("url")), message["snapshot"])
-            changed = sum(r["status"].startswith("Selected") for r in rows)
-            return {"sync": rows, "message": "%d slot(s) changed. Presets stay unsaved project choices." % changed}
+            return {"sync": rows, "message": sync_summary(rows)}
 
         # UI thread: reads presets and config, and hands network work to the worker.
         def _on_message(self, message):
@@ -440,7 +572,7 @@ if orca is not None:
                 if command in ("init", "save_url"):
                     config = self._config()
                     if command == "save_url":
-                        config["moonraker_url"] = (message.get("url") or "").strip().rstrip("/")
+                        config["moonraker_url"] = clean_url(message.get("url"))
                         self.save_config(json.dumps(config))
                     self.window.post({"url": config["moonraker_url"],
                                       "message": "Saved." if command == "save_url" else ""})
@@ -463,7 +595,175 @@ if orca is not None:
             if commands is not None:
                 commands.put(message)
 
+    pages_base = getattr(getattr(orca, "pages", None), "PagesPluginCapabilityBase", None)
+    page_class = None
+
+    if pages_base is not None:
+        class SlotSyncPage(pages_base):
+            """The "Slot Sync" tab, plus the optional automatic sync on lifecycle events.
+
+            Threads: on_message and most lifecycle events arrive on Orca's UI thread, which must
+            not wait on the network or on begin_update(). Syncs run on a background thread.
+            """
+
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self._lock = threading.Lock()
+                self._running = False
+                self._timer = None
+                self._last = ""
+
+            def get_name(self):
+                return TAB_NAME
+
+            def get_ui(self):
+                return TAB_PAGE
+
+            def get_default_config(self):
+                return {"printers": {}, "auto_sync": False}
+
+            def _config(self):
+                return tab_config(self.get_config())
+
+            def _printer(self):
+                try:
+                    preset = orca.host.current_printer_preset()
+                    return str(getattr(preset, "name", "") or "")
+                except Exception:
+                    return ""
+
+            def _post(self, data):
+                try:
+                    self.post_message(data)
+                except Exception:
+                    pass   # the tab isn't built yet: post_message() before that is dropped anyway
+
+            def _state(self, **extra):
+                config, printer = self._config(), self._printer()
+                state = {"printer": printer, "url": config["printers"].get(printer, ""),
+                         "auto": config["auto_sync"], "last": self._last}
+                state.update(extra)
+                return state
+
+            # UI thread.
+            def on_message(self, data):
+                message = dict(data) if isinstance(data, dict) else {}
+                command = message.get("command")
+                try:
+                    if command == "init":
+                        self._post(self._state())
+                    elif command == "save_url":
+                        printer = self._printer()
+                        if not printer:
+                            raise ValueError("Select a printer preset first.")
+                        config = self._config()
+                        url = clean_url(message.get("url"))
+                        if url:
+                            Moonraker(url)   # validates the form
+                            config["printers"][printer] = url
+                        else:
+                            config["printers"].pop(printer, None)
+                        self.save_config(json.dumps(config))
+                        self._post(self._state(message="Saved for %s." % printer))
+                    elif command == "auto":
+                        config = self._config()
+                        config["auto_sync"] = bool(message.get("enabled"))
+                        self.save_config(json.dumps(config))
+                        self._post(self._state(message="Automatic sync %s." %
+                                               ("on" if config["auto_sync"] else "off")))
+                    elif command == "sync":
+                        url = clean_url(message.get("url")) or self._config()["printers"].get(self._printer(), "")
+                        Moonraker(url)   # fail fast, on this thread, if there's no usable URL
+                        snapshot = preset_snapshot(orca.host.preset_bundle())
+                        self._start(lambda: self._sync(url, snapshot, auto=False))
+                except Exception as error:
+                    self._post({"error": str(error)})
+
+            # Lifecycle: keep it short and never block; the slicer waits for this to return.
+            def on_lifecycle_event(self, event, ctx):
+                try:
+                    if not is_auto_sync_event(event, ctx) or not self._config()["auto_sync"]:
+                        return
+                    with self._lock:
+                        if self._timer is not None:
+                            self._timer.cancel()
+                        timer = threading.Timer(AUTO_SYNC_DELAY, self._auto_sync)
+                        timer.daemon = True
+                        self._timer = timer
+                    timer.start()
+                except Exception:
+                    pass   # e.g. Orca refused the thread; the next event tries again
+
+            # Timer thread.
+            def _auto_sync(self):
+                with self._lock:
+                    self._timer = None
+                printer = self._printer()
+                url = self._config()["printers"].get(printer, "")
+                if not url:
+                    self._last = "Auto-sync skipped: no Moonraker URL saved for %s." % (printer or "this printer")
+                    self._post(self._state())
+                    return
+                try:
+                    snapshot = preset_snapshot(orca.host.preset_bundle())
+                except Exception as error:
+                    self._last = "Auto-sync failed reading presets: %s" % error
+                    self._post(self._state())
+                    return
+                self._sync(url, snapshot, auto=True)
+
+            def _start(self, work):
+                # "Working…" goes first: a quick sync could otherwise post its result before it.
+                self._post({"busy": True, "message": "Working…"})
+                try:
+                    threading.Thread(target=work, daemon=True).start()
+                except PermissionError:
+                    self._post({"error": THREAD_DENIED})
+
+            # Background thread: network and begin_update() happen here.
+            def _sync(self, url, snapshot, auto):
+                with self._lock:
+                    if self._running:
+                        if not auto:
+                            self._post({"error": "A sync is already running."})
+                        return
+                    self._running = True
+                try:
+                    filament = orca.host.preset.filament
+                    setter = getattr(filament, "set_slot_color", None)
+                    rows = sync_slots(
+                        Moonraker(url), snapshot,
+                        select=lambda slot, name: filament.begin_update(slot, name).commit(),
+                        color=lambda slot, c: bool(setter and c) and (setter(slot, [c]) or True))
+                    summary = sync_summary(rows)
+                    if auto:
+                        self._last = "Last auto-sync (%s): %s" % (self._printer() or url, summary)
+                    self._post(self._state(sync=rows, message=summary))
+                except Exception as error:
+                    if auto:
+                        self._last = "Last auto-sync failed: %s" % error
+                        self._post(self._state())
+                    else:
+                        self._post({"error": str(error)})
+                finally:
+                    with self._lock:
+                        self._running = False
+
+        page_class = SlotSyncPage
+
     @orca.plugin
     class PipSpoolSlotSyncPlugin(orca.base):
         def register_capabilities(self):
+            if page_class is not None:
+                try:
+                    orca.request_permissions(threading=True)
+                except (TypeError, AttributeError):
+                    pass   # older builds ask on first use instead
+                orca.register_capability(page_class)
             orca.register_capability(PipSpoolSlotSync)
+
+    return PipSpoolSlotSync, page_class, PipSpoolSlotSyncPlugin
+
+
+if orca is not None:
+    PipSpoolSlotSync, SlotSyncPage, PipSpoolSlotSyncPlugin = build_plugin(orca)

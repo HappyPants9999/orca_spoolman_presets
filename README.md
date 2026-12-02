@@ -26,21 +26,32 @@ Selecting a preset resets the slot's color, so the plugin then sets it back from
 ## Install
 
 1. If the original Orca Spoolman Presets plugin is installed, uninstall it first.
-2. In OrcaSlicer, open **Plugins → Install local plugin** and pick `orca_spoolman_presets.py`.
-3. Run **PipSpool Slot Sync**, enter the Moonraker URL (for example `http://192.168.1.50:7125`), and click **Save**.
+2. In OrcaSlicer, open **Plugins → Install local plugin** and pick `orca_spoolman_presets.py`. If you're replacing an older version, install it over that one and restart OrcaSlicer.
+3. Open the new **Slot Sync** tab (next to Prepare, Preview… and PipSpool). With your printer preset selected, enter its Moonraker URL (for example `http://192.168.1.50:7125`) and click **Save for this printer**. Repeat for each printer: the URL is stored per Orca printer preset.
+4. If Orca asks whether the plugin may start a background thread, allow it (or later under **Plugins → Permissions**). Syncs run on that thread so the slicer never waits on the network.
 
 ## Use
 
-1. Press Orca's own **Synchronize filament list**. This sets the slot count and colors.
-2. Press **Sync slots from printer** in this plugin.
+1. On a multi-tool printer, press Orca's own **Synchronize filament list** first. This sets the slot count and colors.
+2. In the **Slot Sync** tab, press **Sync slots from printer**.
 
 The selections are ordinary slot choices in the project, exactly as if you had picked them by hand.
+
+The original window is still there too: **Plugins**, expand **PipSpool Slot Sync**, run it. It keeps its own single Moonraker URL.
+
+### Automatic sync
+
+Tick **Sync slots on their own when I pick a printer or start a new project** in the Slot Sync tab. Then, 1.5 seconds after you pick a printer preset or start a new project, the plugin syncs the slots from that printer's saved Moonraker URL. Printers without a saved URL are skipped (the tab says so). It does not run when you pick a filament or open a saved project, so a project keeps the slots it was saved with.
+
+Auto-sync replaces whatever was in a slot at those moments, including a profile you picked by hand (for example a PipSpool V3 calibrated profile). Pick that one again afterwards, or leave auto-sync off. It is off by default.
 
 ## Development
 
 ```
 python -m unittest discover -s tests
 ```
+
+`tests/test_plugin.py` drives the tab and the automatic sync through a simulated `orca` module; nothing there needs OrcaSlicer.
 
 ## License
 
