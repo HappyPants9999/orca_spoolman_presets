@@ -7,7 +7,7 @@
 # name = "PipSpool Slot Sync"
 # description = "Selects the PipSpool profile of the Spoolman spool loaded in each lane of a Moonraker printer for the matching filament slot. Never creates presets."
 # author = "HappyPants9999 (fork of DIEHARDave/orca_spoolman_presets)"
-# version = "0.3.0"
+# version = "0.3.1"
 # ///
 """PipSpool Slot Sync.
 
@@ -612,6 +612,7 @@ def build_plugin(orca):
                 self._running = False
                 self._timer = None
                 self._last = ""
+                self._event_printer = ""   # name from the last PresetSelected(printer) event
 
             def get_name(self):
                 return TAB_NAME
@@ -626,11 +627,17 @@ def build_plugin(orca):
                 return tab_config(self.get_config())
 
             def _printer(self):
-                try:
-                    preset = orca.host.current_printer_preset()
-                    return str(getattr(preset, "name", "") or "")
-                except Exception:
-                    return ""
+                """The selected printer preset's name. current_printer_preset() is a method of the
+                PresetBundle; the name from the last printer-selected event is the fallback."""
+                for get in (lambda: orca.host.preset_bundle().current_printer_preset(),
+                            lambda: orca.host.current_printer_preset()):
+                    try:
+                        name = str(getattr(get(), "name", "") or "").strip()
+                    except Exception:
+                        continue
+                    if name:
+                        return name
+                return self._event_printer
 
             def _post(self, data):
                 try:
@@ -682,6 +689,10 @@ def build_plugin(orca):
             # Lifecycle: keep it short and never block; the slicer waits for this to return.
             def on_lifecycle_event(self, event, ctx):
                 try:
+                    if (event_name(event) == "PresetSelected" and
+                            str(getattr(ctx, "msg", "") or "").strip().lower() == "printer"):
+                        self._event_printer = str(getattr(ctx, "name", "") or "").strip() or self._event_printer
+                        self._post(self._state())
                     if not is_auto_sync_event(event, ctx) or not self._config()["auto_sync"]:
                         return
                     with self._lock:

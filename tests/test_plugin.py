@@ -61,6 +61,11 @@ class FakeOrca:
         class Bundle:
             filaments = Filaments()
 
+            def current_printer_preset(self):   # a PresetBundle method, as in Orca
+                if fake.printer is None:
+                    raise AttributeError("no printer")
+                return types.SimpleNamespace(name=fake.printer)
+
             def current_filament_preset_names(self):
                 return list(fake.slots)
 
@@ -72,7 +77,6 @@ class FakeOrca:
             register_capability=self.registered.append,
             request_permissions=lambda **kw: self.permissions.append(kw),
             host=types.SimpleNamespace(
-                current_printer_preset=lambda: types.SimpleNamespace(name=fake.printer),
                 preset_bundle=Bundle,
                 preset=types.SimpleNamespace(filament=types.SimpleNamespace(
                     begin_update=Update,
@@ -209,6 +213,16 @@ class SlotSyncTabTest(unittest.TestCase):
         finally:
             osp.threading.Thread = real
         self.assertIn("Permissions", self.last()["error"])
+
+
+    def test_printer_name_comes_from_the_bundle_or_the_event(self):
+        self.page.on_message({"command": "init"})
+        self.assertEqual(self.last()["printer"], "Little Bastard 0.4 nozzle")
+        self.orca.printer = None                                   # bundle can't tell
+        self.page.on_lifecycle_event(event("PresetSelected"), types.SimpleNamespace(msg="printer", name="Fancy Bastard"))
+        self.assertEqual(self.last()["printer"], "Fancy Bastard")  # the tab updates right away
+        self.page.on_message({"command": "save_url", "url": "http://p1s:7125"})
+        self.assertEqual(json.loads(self.page.get_config())["printers"], {"Fancy Bastard": "http://p1s:7125"})
 
 
 class HelperTest(unittest.TestCase):
