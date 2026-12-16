@@ -248,7 +248,7 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(selected, [(3, PIP[0]["name"])])
         self.assertEqual(colored, [(3, "#1E88E5")])
         self.assertEqual(rows[0]["status"], "No spool loaded; already generic")
-        self.assertEqual(rows[1]["status"], "Selected (PipSpool), color set")
+        self.assertEqual(rows[2]["status"], "Selected (PipSpool), color set")
 
     def test_works_without_spoolman(self):
         lanes = {"T1": {"lane": "1", "spool_id": 42, "material": "PLA"}}
