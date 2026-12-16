@@ -7,7 +7,7 @@
 # name = "PipSpool Slot Sync"
 # description = "Selects the PipSpool profile of the Spoolman spool loaded in each lane of a Moonraker printer for the matching filament slot. Never creates presets."
 # author = "HappyPants9999 (fork of DIEHARDave/orca_spoolman_presets)"
-# version = "0.3.1"
+# version = "0.4.0"
 # ///
 """PipSpool Slot Sync.
 
@@ -23,9 +23,11 @@ Sync slots
 
     The preset is, in order:
       1. the "orca_preset" extra field of the spool, then of its filament (explicit override);
-      2. the PipSpool profile for that spool: the one whose name holds "(#<spool id>)" exactly
+      2. PipSpool's printer/nozzle calibration of that spool, "(#<spool id>) <printer> <nozzle> mm
+         - PipSpool calibration <hash>", when exactly one fits the selected printer;
+      3. the PipSpool profile for that spool: the one whose name holds "(#<spool id>)" exactly
          once and ends in " - PipSpool" (or the older " - Spoolman"), as PipSpool itself decides;
-      3. the compatible preset whose name, without any " @Printer" suffix, is the longest
+      4. the compatible preset whose name, without any " @Printer" suffix, is the longest
          whole-word prefix of "<vendor> <filament name>" or "<vendor> <material> <filament name>".
 
 This fork never creates or edits presets: PipSpool owns them.
@@ -51,6 +53,9 @@ RANK_USER, RANK_BUNDLE, RANK_SYSTEM = 0, 1, 2
 MATERIALS = {"PLA", "PETG", "PET", "PCTG", "ABS", "ASA", "TPU", "TPE", "PA", "PA6", "PA12", "PC",
              "PVA", "HIPS", "PP", "PPS", "PEEK", "NYLON", "CF", "GF"}
 PIPSPOOL_NAME_RE = re.compile(r"^(?P<core>.*? - (?:PipSpool|Spoolman))(?: @.*)?$")
+# PipSpool 3's "Sync printer/nozzle calibration" profiles. Only the id and the fixed tail are read;
+# which printer a calibration is for is left to Orca's own compatibility check.
+CALIBRATION_NAME_RE = re.compile(r"^\(#([1-9]\d*)\) .+ - PipSpool calibration [0-9a-f]{16}$")
 
 
 # Matching. Plain functions: no orca, no network.
@@ -88,6 +93,18 @@ def pipspool_spool_id(name):
         return None
     ids = re.findall(r"\(#(\d+)\)", match.group("core"))
     return int(ids[0]) if len(ids) == 1 and int(ids[0]) > 0 else None
+
+
+def calibration_spool_id(name):
+    """Spool id of a PipSpool printer/nozzle calibration profile name, else None."""
+    match = CALIBRATION_NAME_RE.match((name or "").rsplit("/", 1)[-1].strip())
+    return int(match.group(1)) if match else None
+
+
+def find_calibration(spool_id, calibrations):
+    """(preset, how many fit) for a spool on the selected printer. Two that fit are never guessed between."""
+    fit = [c for c in calibrations if c["spool_id"] == spool_id and c["usable"]]
+    return (fit[0] if len(fit) == 1 else None), len(fit)
 
 
 def find_pipspool_preset(spool_id, pipspool):
@@ -194,8 +211,13 @@ def choose_preset(spool_id, spool, snap):
         if cand is None:
             return None, "", 'orca_preset "%s" is not a compatible preset' % named
         return cand, "orca_preset", ""
+    calibrated, fitting = find_calibration(spool_id, snap.get("calibrations", []))
+    if calibrated is not None:
+        return calibrated, "PipSpool calibration", ""
     pip, problem = find_pipspool_preset(spool_id, snap["pipspool"])
     if pip is not None:
+        if fitting > 1:
+            return pip, "PipSpool; %d calibrations fit this printer, pick one by hand" % fitting, ""
         return pip, "PipSpool", ""
     if problem:
         return None, "", problem
@@ -255,7 +277,7 @@ class Moonraker:
 def preset_snapshot(bundle):
     """Filament presets as plain data. Runs on the UI thread, which owns the live presets."""
     filaments = bundle.filaments
-    candidates, pipspool = [], []
+    candidates, pipspool, calibrations = [], [], []
     for index in range(filaments.size()):
         preset = filaments.preset(index)
         if preset.is_default:
@@ -269,7 +291,11 @@ def preset_snapshot(bundle):
         if spool_id is not None:
             pipspool.append({"spool_id": spool_id, "name": preset.name, "base": base,
                              "rank": rank, "usable": usable})
-    return {"candidates": candidates, "pipspool": pipspool,
+        spool_id = calibration_spool_id(preset.name)
+        if spool_id is not None:
+            calibrations.append({"spool_id": spool_id, "name": preset.name, "base": base,
+                                 "rank": rank, "usable": usable})
+    return {"candidates": candidates, "pipspool": pipspool, "calibrations": calibrations,
             "slots": list(bundle.current_filament_preset_names())}
 
 
@@ -452,7 +478,7 @@ label.check { display: flex; gap: 8px; align-items: flex-start; cursor: pointer;
 label.check input { margin-top: 3px; }
 </style></head><body>
 <h1>PipSpool Slot Sync</h1>
-<p class="note">Puts the PipSpool profile of each loaded spool (from the printer's Moonraker <code>lane_data</code>) into its filament slot.</p>
+<p class="note">Puts the PipSpool profile of each loaded spool (from the printer's Moonraker <code>lane_data</code>) into its filament slot. A PipSpool calibration made for this printer and nozzle is used first.</p>
 
 <h2>Printer: <span id="printer">…</span></h2>
 <div class="row"><label for="url">Moonraker URL</label>
@@ -467,7 +493,7 @@ label.check input { margin-top: 3px; }
 
 <h2>Automatic</h2>
 <label class="check"><input type="checkbox" id="auto"><span>Sync slots on their own when I pick a printer or start a new project.
-  <span class="dim">This replaces a profile you picked by hand (for example a calibrated one) at those moments. Printers without a saved URL are skipped.</span></span></label>
+  <span class="dim">This replaces a profile you picked by hand at those moments. Printers without a saved URL are skipped.</span></span></label>
 <p class="dim" id="last"></p>
 <script>
 'use strict';

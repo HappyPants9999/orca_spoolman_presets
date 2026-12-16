@@ -11,8 +11,9 @@ It is a fork of [DIEHARDave/orca_spoolman_presets](https://github.com/DIEHARDave
 ## How a slot's preset is chosen
 
 1. The `orca_preset` extra field on the spool, then on its filament. This is an explicit override.
-2. **The PipSpool profile for the spool.** If that profile exists but is hidden or not compatible with the selected printer, the plugin reports it instead of guessing.
-3. Otherwise, the original's name match (`<vendor> <filament name>` against your presets), labeled "no PipSpool profile" so you can tell.
+2. **The spool's PipSpool calibration for the selected printer**, if you made one with PipSpool 3's *Sync printer/nozzle calibration* (`(#42) <printer> 0.4 mm - PipSpool calibration …`). Orca's own compatibility check decides whether it fits the printer and nozzle. If more than one fits, the plugin uses the ordinary profile and says so.
+3. **The PipSpool profile for the spool.** If that profile exists but is hidden or not compatible with the selected printer, the plugin reports it instead of guessing.
+4. Otherwise, the original's name match (`<vendor> <filament name>` against your presets), labeled "no PipSpool profile" so you can tell.
 
 Selecting a preset resets the slot's color, so the plugin then sets it back from the lane's color where Orca allows it.
 
@@ -43,7 +44,7 @@ The original window is still there too: **Plugins**, expand **PipSpool Slot Sync
 
 Tick **Sync slots on their own when I pick a printer or start a new project** in the Slot Sync tab. Then, 1.5 seconds after you pick a printer preset or start a new project, the plugin syncs the slots from that printer's saved Moonraker URL. Printers without a saved URL are skipped (the tab says so). It does not run when you pick a filament or open a saved project, so a project keeps the slots it was saved with.
 
-Auto-sync replaces whatever was in a slot at those moments, including a profile you picked by hand (for example a PipSpool V3 calibrated profile). Pick that one again afterwards, or leave auto-sync off. It is off by default.
+Auto-sync replaces whatever was in a slot at those moments, including a profile you picked by hand. PipSpool calibrations for the selected printer are picked automatically, so they survive it. It is off by default.
 
 ## Development
 

@@ -112,6 +112,49 @@ class PipSpoolTest(unittest.TestCase):
         self.assertIn("Synchronize now", problem)
 
 
+CAL_SV08 = "(#42) Sovol SV08 INDX 0.4 mm - PipSpool calibration 0123456789abcdef"
+CAL_V0 = "(#42) Little Bastard 0.4 mm - PipSpool calibration fedcba9876543210"
+
+
+def with_calibrations(*names_usable, pipspool=PIP):
+    return dict(SNAP, pipspool=pipspool, calibrations=[
+        {"spool_id": osp.calibration_spool_id(n), "name": n, "base": n, "rank": osp.RANK_USER, "usable": u}
+        for n, u in names_usable])
+
+
+class CalibrationTest(unittest.TestCase):
+    def test_calibration_names(self):
+        self.assertEqual(osp.calibration_spool_id(CAL_SV08), 42)
+        self.assertIsNone(osp.pipspool_spool_id(CAL_SV08))
+        for name in (PIP[0]["name"], CAL_SV08[:-1], CAL_SV08 + " copy", "SV08 - PipSpool calibration 0123456789abcdef",
+                     "(#0) x - PipSpool calibration 0123456789abcdef", "", None):
+            self.assertIsNone(osp.calibration_spool_id(name), name)
+
+    def test_calibration_for_this_printer_beats_the_ordinary_profile(self):
+        cand, how, _ = osp.choose_preset(42, {}, with_calibrations((CAL_V0, False), (CAL_SV08, True)))
+        self.assertEqual((cand["name"], how), (CAL_SV08, "PipSpool calibration"))
+
+    def test_calibration_for_another_printer_or_spool_is_ignored(self):
+        other = CAL_SV08.replace("#42", "#43")
+        cand, how, _ = osp.choose_preset(42, {}, with_calibrations((CAL_V0, False), (other, True)))
+        self.assertEqual((cand["name"], how), (PIP[0]["name"], "PipSpool"))
+
+    def test_two_fitting_calibrations_are_not_guessed_between(self):
+        cand, how, _ = osp.choose_preset(42, {}, with_calibrations((CAL_V0, True), (CAL_SV08, True)))
+        self.assertEqual(cand["name"], PIP[0]["name"])
+        self.assertIn("2 calibrations fit", how)
+
+    def test_calibration_works_when_the_ordinary_profile_is_hidden(self):
+        hidden = [dict(PIP[0], usable=False)]
+        cand, _, problem = osp.choose_preset(42, {}, with_calibrations((CAL_SV08, True), pipspool=hidden))
+        self.assertEqual((cand["name"], problem), (CAL_SV08, ""))
+
+    def test_orca_preset_still_wins(self):
+        spool = {"extra": {"orca_preset": '"Sunlu HS PLA+"'}}
+        cand, how, _ = osp.choose_preset(42, spool, with_calibrations((CAL_SV08, True)))
+        self.assertEqual((cand["name"], how), ("Sunlu HS PLA+", "orca_preset"))
+
+
 class FakeMoonraker:
     def __init__(self, lanes, spools, spoolman_up=True):
         self.lanes, self.spools, self.up = lanes, spools, spoolman_up
