@@ -15,7 +15,9 @@ It is a fork of [DIEHARDave/orca_spoolman_presets](https://github.com/DIEHARDave
 3. **The PipSpool profile for the spool.** If that profile exists but is hidden or not compatible with the selected printer, the plugin reports it instead of guessing.
 4. Otherwise, the original's name match (`<vendor> <filament name>` against your presets), labeled "no PipSpool profile" so you can tell.
 
-Selecting a preset resets the slot's color, so the plugin then sets it back from the lane's color where Orca allows it.
+**Tools without a spool go back to a generic profile** (`Generic PLA` for your printer), so a slot never keeps the profile of a spool that is gone. A slot that already holds a generic profile is left alone. The number of tools comes from the printer preset's nozzles; extra filament slots you add by hand on a single-tool printer aren't touched.
+
+The plugin also sets each slot's color from its lane where Orca allows it. OrcaSlicer 2.5.3 doesn't offer that to plugins, so there the colors come from Orca's own **Synchronize filament list**.
 
 ## Requirements
 
