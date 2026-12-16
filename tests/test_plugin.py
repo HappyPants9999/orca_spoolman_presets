@@ -24,6 +24,7 @@ class FakeOrca:
 
     def __init__(self, printer="Little Bastard 0.4 nozzle", slots=("Generic ABS",)):
         self.printer = printer
+        self.nozzles = "0.4"
         self.slots = list(slots)
         self.presets = [Preset("Generic ABS"), Preset(PIP_NAME)]
         self.selected, self.colors, self.registered, self.permissions = [], [], [], []
@@ -64,7 +65,7 @@ class FakeOrca:
             def current_printer_preset(self):   # a PresetBundle method, as in Orca
                 if fake.printer is None:
                     raise AttributeError("no printer")
-                return types.SimpleNamespace(name=fake.printer)
+                return types.SimpleNamespace(name=fake.printer, config_value=lambda key: fake.nozzles)
 
             def current_filament_preset_names(self):
                 return list(fake.slots)
@@ -171,6 +172,17 @@ class SlotSyncTabTest(unittest.TestCase):
         self.page.on_message({"command": "sync", "url": "http://sv08:7125"})
         self.assertTrue(self.wait_for(lambda: len(self.orca.selected) == 2))
         self.assertEqual(self.orca.selected[-1], (1, PIP_NAME))
+
+    def test_tools_without_a_spool_go_back_to_generic(self):
+        generic = Preset("Generic PLA @System")
+        generic.is_system = True
+        self.orca.presets += [generic, Preset("(#6) Bambu Lab PLA Basic - PipSpool")]
+        self.orca.slots[:] = ["(#6) Bambu Lab PLA Basic - PipSpool"] * 3
+        self.orca.nozzles = "0.4,0.4,0.4"
+        self.page.on_message({"command": "sync", "url": "http://sv08:7125"})
+        self.assertTrue(self.wait_for(lambda: "sync" in self.last()))
+        self.assertEqual(self.orca.slots, [PIP_NAME, "Generic PLA @System", "Generic PLA @System"])
+        self.assertIn("3 slot(s) changed", self.last()["message"])
 
     def test_sync_without_url_reports(self):
         self.page.on_message({"command": "sync", "url": ""})

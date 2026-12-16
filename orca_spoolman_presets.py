@@ -7,7 +7,7 @@
 # name = "PipSpool Slot Sync"
 # description = "Selects the PipSpool profile of the Spoolman spool loaded in each lane of a Moonraker printer for the matching filament slot. Never creates presets."
 # author = "HappyPants9999 (fork of DIEHARDave/orca_spoolman_presets)"
-# version = "0.4.0"
+# version = "0.5.0"
 # ///
 """PipSpool Slot Sync.
 
@@ -29,6 +29,9 @@ Sync slots
          once and ends in " - PipSpool" (or the older " - Spoolman"), as PipSpool itself decides;
       4. the compatible preset whose name, without any " @Printer" suffix, is the longest
          whole-word prefix of "<vendor> <filament name>" or "<vendor> <material> <filament name>".
+
+    A tool with no spool goes back to a generic profile ("Generic PLA"), so it does not keep
+    whatever was in the slot before.
 
 This fork never creates or edits presets: PipSpool owns them.
 """
@@ -174,6 +177,34 @@ def find_named_preset(name, candidates):
     return min(named, key=lambda c: c["rank"]) if named else None
 
 
+def generic_preset(material, candidates):
+    """The built-in "Generic <material>" preset for this printer, or Generic PLA; None without either.
+
+    A printer's own ("Generic PLA @Sovol SV08") beats the library's "@System" one.
+    """
+    for wanted in (material, "PLA"):
+        base = ("Generic %s" % (wanted or "").strip()).casefold()
+        found = [c for c in candidates if c["rank"] == RANK_SYSTEM and c["base"].casefold() == base]
+        if found:
+            return min(found, key=lambda c: (c["name"].endswith("@System"), c["name"]))
+    return None
+
+
+def is_generic(name, candidates):
+    """True when a slot already holds a built-in generic preset that fits the printer."""
+    return any(c["name"] == name and c["rank"] == RANK_SYSTEM and c["base"].startswith("Generic ")
+               for c in candidates)
+
+
+def tool_count(bundle):
+    """Tools of the selected printer preset: one per nozzle diameter; 0 when Orca doesn't say."""
+    try:
+        value = bundle.current_printer_preset().config_value("nozzle_diameter")
+    except Exception:
+        return 0
+    return len([v for v in value.split(",") if v.strip()]) if isinstance(value, str) else 0
+
+
 def normalize_color(value):
     """'#RRGGBB' from '#rrggbb', 'RRGGBB', '0xRRGGBB' or with an alpha byte; '' when not a color."""
     text = str(value or "").strip()
@@ -242,6 +273,10 @@ def set_slot_color(slot, color):
 
 # Moonraker and Spoolman
 
+class NotFound(RuntimeError):
+    """Moonraker answered HTTP 404."""
+
+
 class Moonraker:
     def __init__(self, url):
         self.url = (url or "").strip().rstrip("/")
@@ -256,12 +291,21 @@ class Moonraker:
             with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT) as response:
                 return json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as error:
-            raise RuntimeError("Moonraker %s answered HTTP %d" % (path, error.code))
+            kind = NotFound if error.code == 404 else RuntimeError
+            raise kind("Moonraker %s answered HTTP %d" % (path, error.code))
         except (urllib.error.URLError, OSError) as error:
             raise RuntimeError("Cannot reach Moonraker at %s: %s" % (self.url, getattr(error, "reason", error)))
 
     def lane_data(self):
-        return self._request("/server/database/item?namespace=lane_data").get("result", {}).get("value") or {}
+        try:
+            reply = self._request("/server/database/item?namespace=lane_data")
+        except NotFound:
+            # No lane_data at all: nothing is loaded. Make sure this really is Moonraker first,
+            # since an empty answer sends every tool back to a generic profile.
+            if "klippy_state" not in (self._request("/server/info").get("result") or {}):
+                raise
+            return {}
+        return reply.get("result", {}).get("value") or {}
 
     def spoolman(self, path):
         result = self._request("/server/spoolman/proxy",
@@ -296,11 +340,37 @@ def preset_snapshot(bundle):
             calibrations.append({"spool_id": spool_id, "name": preset.name, "base": base,
                                  "rank": rank, "usable": usable})
     return {"candidates": candidates, "pipspool": pipspool, "calibrations": calibrations,
+            "tools": tool_count(bundle),
             "slots": list(bundle.current_filament_preset_names())}
 
 
+def reset_slot(row, material, snap, select):
+    """Put a tool without a spool back on a generic profile, and say so in its report row."""
+    slot, slots = row["slot"], snap["slots"]
+    if slot > len(slots):
+        row["status"] = "No spool loaded"
+        return
+    current = slots[slot - 1]
+    if is_generic(current, snap["candidates"]):
+        row["preset"], row["status"] = base_name(current), "No spool loaded; already generic"
+        return
+    cand = generic_preset(material, snap["candidates"])
+    if cand is None:
+        row["status"] = "No spool loaded, and no Generic PLA profile for this printer; slot left as it was"
+        return
+    try:
+        select(slot, cand["name"])
+    except Exception as error:      # one refused reset must not stop the loaded tools
+        row["status"] = "No spool loaded; could not reset the slot: %s" % error
+        return
+    row["preset"], row["status"] = cand["base"], "Selected (no spool loaded)"
+
+
 def sync_slots(moonraker, snap, select=None, color=None):
-    """Select a preset per lane; returns one report row per lane.
+    """Select a preset per tool; returns one report row per tool.
+
+    Tools are the printer preset's nozzles, plus any further lane the printer reports. Slots
+    beyond those (filaments added by hand on a single-tool printer) are left alone.
 
     select(slot, preset_name) and color(slot, '#RRGGBB') -> bool default to the Orca calls.
     """
@@ -308,11 +378,14 @@ def sync_slots(moonraker, snap, select=None, color=None):
     color = color or set_slot_color
     rows = []
     slots = snap["slots"]
-    for slot, spool_id, lane_material, lane_color in lanes_from_lane_data(moonraker.lane_data()):
+    lanes = {lane[0]: lane for lane in lanes_from_lane_data(moonraker.lane_data())}
+    tools = min(len(slots), max([snap.get("tools", 0)] + list(lanes)))
+    for slot in sorted(set(range(1, tools + 1)) | set(lanes)):
+        _, spool_id, lane_material, lane_color = lanes.get(slot, (slot, None, "", ""))
         row = {"slot": slot, "spool": spool_id, "spool_name": "", "preset": "", "status": ""}
         rows.append(row)
         if spool_id is None:
-            row["status"] = "No Spoolman spool in this lane" if lane_material else "Empty lane"
+            reset_slot(row, lane_material, snap, select)
             continue
         try:
             spool = moonraker.spoolman("/v1/spool/%d" % spool_id) or {}
@@ -478,7 +551,7 @@ label.check { display: flex; gap: 8px; align-items: flex-start; cursor: pointer;
 label.check input { margin-top: 3px; }
 </style></head><body>
 <h1>PipSpool Slot Sync</h1>
-<p class="note">Puts the PipSpool profile of each loaded spool (from the printer's Moonraker <code>lane_data</code>) into its filament slot. A PipSpool calibration made for this printer and nozzle is used first.</p>
+<p class="note">Puts the PipSpool profile of each loaded spool (from the printer's Moonraker <code>lane_data</code>) into its filament slot. A PipSpool calibration made for this printer and nozzle is used first. Tools without a spool go back to a generic profile.</p>
 
 <h2>Printer: <span id="printer">…</span></h2>
 <div class="row"><label for="url">Moonraker URL</label>

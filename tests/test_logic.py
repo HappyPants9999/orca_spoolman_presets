@@ -155,6 +155,72 @@ class CalibrationTest(unittest.TestCase):
         self.assertEqual((cand["name"], how), ("Sunlu HS PLA+", "orca_preset"))
 
 
+GENERICS = [cand("Generic PLA @Sovol SV08", osp.RANK_SYSTEM), cand("Generic PLA @System", osp.RANK_SYSTEM),
+            cand("Generic PETG @System", osp.RANK_SYSTEM)]
+
+
+class ResetTest(unittest.TestCase):
+    """Tools without a spool go back to a generic profile."""
+
+    def sync(self, lanes, slots, tools, candidates=GENERICS, refuse=()):
+        selected = []
+
+        def select(slot, name):
+            if slot in refuse:
+                raise RuntimeError("not offered")
+            selected.append((slot, name))
+        snap = {"candidates": candidates, "pipspool": PIP, "calibrations": [], "slots": slots, "tools": tools}
+        return osp.sync_slots(FakeMoonraker(lanes, {}), snap, select=select, color=lambda s, c: False), selected
+
+    T7 = {"T7": {"lane": "7", "spool_id": 42, "material": "PLA"}}
+
+    def test_indx_with_stale_profiles(self):
+        stale = "(#6) Bambu Lab PLA Basic - PipSpool"
+        slots = [stale, stale, "Generic PLA @Sovol SV08"] + ["Generic PETG @System"] * 4 + [stale]
+        rows, selected = self.sync(self.T7, slots, 8)
+        self.assertEqual(selected, [(1, "Generic PLA @Sovol SV08"), (2, "Generic PLA @Sovol SV08"), (8, PIP[0]["name"])])
+        self.assertEqual([r["slot"] for r in rows], list(range(1, 9)))
+        self.assertEqual(rows[2]["status"], "No spool loaded; already generic")
+
+    def test_hand_added_slots_of_a_single_tool_printer_are_kept(self):
+        lanes = {"T0": {"lane": "0", "spool_id": 42}}
+        _, selected = self.sync(lanes, ["x", "mine", "mine too"], 1)
+        self.assertEqual(selected, [(1, PIP[0]["name"])])
+
+    def test_nothing_loaded_resets_every_tool(self):
+        _, selected = self.sync({}, ["a", "b"], 2)
+        self.assertEqual([s for s, _ in selected], [1, 2])
+
+    def test_material_without_a_spool_gets_that_generic(self):
+        _, selected = self.sync({"T0": {"lane": "0", "material": "PETG"}, "T1": {"lane": "1", "material": "ASA"}}, ["a", "b"], 2)
+        self.assertEqual(selected, [(1, "Generic PETG @System"), (2, "Generic PLA @Sovol SV08")])
+
+    def test_refused_or_missing_generic_does_not_stop_the_loaded_tools(self):
+        rows, selected = self.sync(self.T7, ["a"] * 8, 8, refuse=(1,))
+        self.assertIn("could not reset", rows[0]["status"])
+        self.assertEqual(len(selected), 7)
+        rows, selected = self.sync(self.T7, ["a"] * 8, 8, candidates=[])
+        self.assertEqual(selected, [(8, PIP[0]["name"])])
+        self.assertIn("left as it was", rows[0]["status"])
+
+
+class LaneData404Test(unittest.TestCase):
+    def lane_data(self, info):
+        moonraker = osp.Moonraker("http://x:1")
+
+        def request(path, body=None):
+            if path.startswith("/server/database"):
+                raise osp.NotFound("404")
+            return info
+        moonraker._request = request
+        return moonraker.lane_data()
+
+    def test_missing_namespace_means_nothing_loaded_only_on_moonraker(self):
+        self.assertEqual(self.lane_data({"result": {"klippy_state": "ready"}}), {})
+        with self.assertRaises(osp.NotFound):
+            self.lane_data({})
+
+
 class FakeMoonraker:
     def __init__(self, lanes, spools, spoolman_up=True):
         self.lanes, self.spools, self.up = lanes, spools, spoolman_up
@@ -181,8 +247,8 @@ class SyncTest(unittest.TestCase):
         rows, selected, colored = self.run_sync(FakeMoonraker(lanes, {42: {"filament": {"name": "Galaxy Blue"}}}))
         self.assertEqual(selected, [(3, PIP[0]["name"])])
         self.assertEqual(colored, [(3, "#1E88E5")])
-        self.assertEqual(rows[0]["status"], "Empty lane")
-        self.assertEqual(rows[1]["status"], "Selected (PipSpool), color set")
+        self.assertEqual(rows[0]["status"], "No spool loaded; already generic")
+        self.assertEqual(rows[2]["status"], "Selected (PipSpool), color set")
 
     def test_works_without_spoolman(self):
         lanes = {"T1": {"lane": "1", "spool_id": 42, "material": "PLA"}}
