@@ -160,6 +160,18 @@ class SlotSyncTabTest(unittest.TestCase):
         self.assertEqual(self.last()["sync"][0]["status"], "Selected (PipSpool), color set")
         self.assertIn("1 slot(s) changed", self.last()["message"])
 
+    def test_sync_follows_the_calibration_of_the_selected_printer(self):
+        cal = "(#5) Little Bastard 0.4 nozzle 0.4 mm - PipSpool calibration 0123456789abcdef"
+        self.orca.presets.append(Preset(cal))
+        self.page.on_message({"command": "sync", "url": "http://little-bastard:7125"})
+        self.assertTrue(self.wait_for(lambda: self.orca.selected))
+        self.assertEqual(self.orca.selected, [(1, cal)])
+        self.assertTrue(self.wait_for(lambda: "sync" in self.last()))
+        self.orca.presets[-1].is_compatible = False          # another printer selected
+        self.page.on_message({"command": "sync", "url": "http://sv08:7125"})
+        self.assertTrue(self.wait_for(lambda: len(self.orca.selected) == 2))
+        self.assertEqual(self.orca.selected[-1], (1, PIP_NAME))
+
     def test_sync_without_url_reports(self):
         self.page.on_message({"command": "sync", "url": ""})
         self.assertIn("Moonraker URL", self.last()["error"])
